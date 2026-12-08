@@ -153,6 +153,11 @@ cat >"$stub_bin/omarchy-provision-next-boot" <<'STUB'
 printf 'omarchy-provision-next-boot %s\n' "$*" >>"${CALL_LOG:?}"
 STUB
 
+cat >"$stub_bin/omarchy-show-logo" <<'STUB'
+#!/bin/bash
+printf 'omarchy-show-logo\n' >>"${CALL_LOG:?}"
+STUB
+
 # omarchy-boot-confirm: still running for as many checks as FAKE_CONFIRM_BUSY
 # holds, after which it has finished the switch. A restart finishes it too
 # when FAKE_RESTART_FINISHES is set.
@@ -1086,3 +1091,80 @@ grep -q "Secure Boot is active" <<<"$out" || fail "aarch64 active state shows ac
 grep -q "Bootloader and kernel signatures are verified." <<<"$out" || fail "aarch64 active state shows neutral subtitle"
 ! grep -q "Ready for Easy Anti-Cheat and Fortnite." <<<"$out" || fail "aarch64 active state must not claim EAC/Fortnite ready"
 pass "ARM64 pre-switch guards, opt-in signed kernel install, and active subtitle work cleanly"
+
+# 16. Presentation windows redraw the logo after interactive sudo and before UEFI disable guidance
+root="$test_dir/redraw-auth/root"
+write_efivar "$root" SecureBoot 0
+write_efivar "$root" SetupMode 1
+rc=0; OMARCHY_PRESENTATION=1 run_case redraw-auth FAKE_SUDO_CACHED=0 FAKE_CONFIRM_ANSWERS=no >/dev/null || rc=$?; (( rc == 0 || rc == 130 ))
+grep -qx "omarchy-show-logo" "$test_dir/redraw-auth.calls" ||
+  fail "presentation mode redraws logo after interactive sudo prompt" "$(cat "$test_dir/redraw-auth.calls")"
+
+# Direct CLI runs (without OMARCHY_PRESENTATION) do not clear the terminal
+root="$test_dir/redraw-cli/root"
+write_efivar "$root" SecureBoot 0
+write_efivar "$root" SetupMode 1
+OMARCHY_PRESENTATION="" run_case redraw-cli FAKE_SUDO_CACHED=0 FAKE_CONFIRM_ANSWERS=no >/dev/null
+! grep -qx "omarchy-show-logo" "$test_dir/redraw-cli.calls" ||
+  fail "CLI run must not call omarchy-show-logo and wipe scrollback" "$(cat "$test_dir/redraw-cli.calls")"
+
+# Transitioning from active status table to UEFI disable guidance redraws the logo in presentation mode
+root="$test_dir/redraw-disable/root"
+mkdir -p "$root/var/lib/omarchy/boot"
+echo "secure_boot=enabled" >"$root/var/lib/omarchy/boot/state"
+write_efivar "$root" SecureBoot 1
+write_efivar "$root" SetupMode 0
+rc=0; OMARCHY_PRESENTATION=1 run_case redraw-disable FAKE_STATUS_MODE=pass FAKE_CHOOSE="Turn off Secure Boot" FAKE_CONFIRM_ANSWERS=no >/dev/null || rc=$?; (( rc == 0 || rc == 130 ))
+grep -qx "omarchy-show-logo" "$test_dir/redraw-disable.calls" ||
+  fail "presentation mode redraws logo before Turn off Secure Boot in UEFI first" "$(cat "$test_dir/redraw-disable.calls")"
+
+# omarchy-launch-floating-terminal-with-presentation exports OMARCHY_PRESENTATION=1
+pres_bin="$test_dir/pres-header-bin"
+mkdir -p "$pres_bin"
+cat >"$pres_bin/omarchy-restart-gum" <<'STUB'
+#!/bin/bash
+:
+STUB
+cat >"$pres_bin/omarchy-show-logo" <<'STUB'
+#!/bin/bash
+:
+STUB
+cat >"$pres_bin/omarchy-show-done" <<'STUB'
+#!/bin/bash
+:
+STUB
+cat >"$pres_bin/uwsm-app" <<'STUB'
+#!/bin/bash
+while (( $# > 0 )) && [[ $1 != "--" ]]; do shift; done
+shift
+exec "$@"
+STUB
+cat >"$pres_bin/xdg-terminal-exec" <<'STUB'
+#!/bin/bash
+while (( $# > 0 )) && [[ $1 != "-e" ]]; do shift; done
+shift
+exec "$@"
+STUB
+chmod +x "$pres_bin"/*
+pres_log="$test_dir/pres-header.log"
+: >"$pres_log"
+cat >"$pres_bin/probe-pres" <<'STUB'
+#!/bin/bash
+printf 'pres=%s\n' "${OMARCHY_PRESENTATION:-}" >>"${PRES_LOG:?}"
+STUB
+chmod +x "$pres_bin/probe-pres"
+PRES_LOG="$pres_log" PATH="$pres_bin:$ROOT/bin:$PATH" \
+  bash "$ROOT/bin/omarchy-launch-floating-terminal-with-presentation" probe-pres
+grep -qx "pres=1" "$pres_log" ||
+  fail "presentation wrapper exports OMARCHY_PRESENTATION=1" "$(cat "$pres_log")"
+# One-time boot-switch-seen notice is printed AFTER interactive sudo redraw so clear never erases it
+root="$test_dir/redraw-switched/root"
+mkdir -p "$root/var/lib/omarchy/boot"
+printf 'phase=active\nnotice_key=switched\n' >"$root/var/lib/omarchy/boot/state"
+write_efivar "$root" SecureBoot 0
+write_efivar "$root" SetupMode 1
+rc=0; out=$(XDG_STATE_HOME="$test_dir/redraw-switched/state" OMARCHY_PRESENTATION=1 run_case redraw-switched FAKE_SUDO_CACHED=0 FAKE_CONFIRM_ANSWERS=no) || rc=$?; (( rc == 0 || rc == 130 ))
+[[ $out == *"Checking firmware keys"*"Omarchy now boots with systemd-boot"* ]] &&
+  grep -qx "omarchy-show-logo" "$test_dir/redraw-switched.calls" ||
+  fail "one-time boot-switch notice is printed after interactive sudo redraw" "$out"
+pass "Presentation mode redraws Secure Boot header after sudo and before UEFI disable instructions"
